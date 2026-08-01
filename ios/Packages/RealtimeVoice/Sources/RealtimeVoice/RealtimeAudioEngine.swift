@@ -1,0 +1,136 @@
+#if os(iOS)
+import Foundation
+import AVFoundation
+import os.log
+
+private let log = Logger(subsystem: "com.abijith.june", category: "RealtimeAudio")
+
+/// Captures microphone audio as PCM16 @ 24 kHz mono (for the Realtime API) and
+/// plays back PCM16 @ 24 kHz audio deltas from the model. iOS only.
+///
+/// Note: this audio path is build-validated; the live websocket/protocol layer is
+/// covered by tests, but mic capture + playback require on-device verification.
+public final class RealtimeAudioEngine: @unchecked Sendable {
+    private let engine = AVAudioEngine()
+    private let player = AVAudioPlayerNode()
+
+    /// Mic PCM16 wire format. Sample rate is chosen per provider in `start`
+    /// (24 kHz for OpenAI, 16 kHz for Gemini Live).
+    private var wireFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 24_000, channels: 1, interleaved: true)!
+    /// Float32 @ 24 kHz for the player node (both providers emit 24 kHz audio).
+    private let playFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)!
+
+    private var onMicChunk: (@Sendable (Data) -> Void)?
+    private var captureConverter: AVAudioConverter?
+    private var playerAttached = false
+    /// Last resolved input description (phone vs glasses) for diagnostics.
+    public private(set) var activeInputDescription = "—"
+
+    public init() {}
+
+    public func start(captureSampleRate: Double = 24_000, onMicChunk: @escaping @Sendable (Data) -> Void) throws {
+        self.onMicChunk = onMicChunk
+        wireFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: captureSampleRate, channels: 1, interleaved: true)!
+        activeInputDescription = try GlassesMicRouter.configureForCapture()
+        try beginEngineCapture()
+    }
+
+    /// Meta-recommended path: activate exclusive HFP, start the engine, wait for
+    /// the Bluetooth route to settle, then verify glasses are the active input.
+    public func startWithHFPSettle(
+        captureSampleRate: Double = 24_000,
+        settleNanoseconds: UInt64 = 2_000_000_000,
+        onMicChunk: @escaping @Sendable (Data) -> Void
+    ) async throws {
+        self.onMicChunk = onMicChunk
+        wireFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: captureSampleRate, channels: 1, interleaved: true)!
+        activeInputDescription = try await GlassesMicRouter.activateHFP(settleNanoseconds: settleNanoseconds / 2)
+        try beginEngineCapture()
+        // Docs: after starting the engine, allow HFP to stabilize before DAT camera.
+        try await Task.sleep(nanoseconds: settleNanoseconds / 2)
+        activeInputDescription = GlassesMicRouter.currentInputDescription()
+        log.info("Realtime capture settled on \(self.activeInputDescription, privacy: .public)")
+    }
+
+    private func beginEngineCapture() throws {
+        if !playerAttached {
+            engine.attach(player)
+            engine.connect(player, to: engine.mainMixerNode, format: playFormat)
+            playerAttached = true
+        }
+
+        let input = engine.inputNode
+        input.removeTap(onBus: 0)
+        // Match the active microphone hardware (16 kHz on glasses HFP). Using the
+        // input node's 48 kHz output format causes the -10868 format mismatch seen
+        // on-device before either wake recognition or Live AI can receive audio.
+        let inputFormat = input.inputFormat(forBus: 0)
+        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+            throw NSError(domain: "RealtimeAudioEngine", code: 1, userInfo: [NSLocalizedDescriptionKey: "Microphone input is unavailable"])
+        }
+        captureConverter = AVAudioConverter(from: inputFormat, to: wireFormat)
+
+        input.installTap(onBus: 0, bufferSize: 2048, format: inputFormat) { [weak self] buffer, _ in
+            self?.handleMic(buffer)
+        }
+
+        engine.prepare()
+        try engine.start()
+        player.play()
+        activeInputDescription = GlassesMicRouter.currentInputDescription()
+        log.info("Realtime capture started on \(self.activeInputDescription, privacy: .public)")
+    }
+
+    public func stop() {
+        engine.inputNode.removeTap(onBus: 0)
+        player.stop()
+        engine.stop()
+        // Drop exclusive HFP so Music can return to A2DP on the glasses.
+        GlassesMicRouter.restorePlaybackFriendlySession()
+    }
+
+    // MARK: Playback
+
+    /// Enqueue a PCM16 @ 24 kHz audio delta from the model for playback.
+    public func enqueue(pcm16 data: Data) {
+        guard let buffer = Self.pcm16ToFloatBuffer(data, format: playFormat) else { return }
+        player.scheduleBuffer(buffer, completionHandler: nil)
+        if !player.isPlaying { player.play() }
+    }
+
+    // MARK: Capture
+
+    private func handleMic(_ buffer: AVAudioPCMBuffer) {
+        guard let converter = captureConverter,
+              let out = AVAudioPCMBuffer(pcmFormat: wireFormat, frameCapacity: 4096) else { return }
+        var error: NSError?
+        var fed = false
+        let status = converter.convert(to: out, error: &error) { _, inStatus in
+            if fed { inStatus.pointee = .noDataNow; return nil }
+            fed = true
+            inStatus.pointee = .haveData
+            return buffer
+        }
+        guard status != .error, out.frameLength > 0,
+              let channelData = out.int16ChannelData else { return }
+        let byteCount = Int(out.frameLength) * MemoryLayout<Int16>.size
+        let data = Data(bytes: channelData[0], count: byteCount)
+        onMicChunk?(data)
+    }
+
+    static func pcm16ToFloatBuffer(_ data: Data, format: AVAudioFormat) -> AVAudioPCMBuffer? {
+        let sampleCount = data.count / MemoryLayout<Int16>.size
+        guard sampleCount > 0,
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(sampleCount)),
+              let floatChannel = buffer.floatChannelData else { return nil }
+        buffer.frameLength = AVAudioFrameCount(sampleCount)
+        data.withUnsafeBytes { raw in
+            let samples = raw.bindMemory(to: Int16.self)
+            for i in 0..<sampleCount {
+                floatChannel[0][i] = Float(samples[i]) / Float(Int16.max)
+            }
+        }
+        return buffer
+    }
+}
+#endif
